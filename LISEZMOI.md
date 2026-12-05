@@ -43,3 +43,33 @@ python hfr_bot.py            # lance la surveillance (ou double-clic sur lancer.
 - Ce qu'il a déjà vu est enregistré dans `etat.json`. Supprime ce fichier pour repartir de zéro.
 - Le bot tourne **tant que la fenêtre reste ouverte** et que le PC est allumé. Pour qu'il tourne en permanence, mets-le sur une machine toujours allumée (Raspberry Pi, petit serveur ou VPS).
 - Il lit seulement les **titres** des annonces, pas leur contenu.
+
+## 4. Installer sur un serveur Linux (VPS)
+
+Sur un VPS Debian ou Ubuntu :
+
+```bash
+git clone https://github.com/p0wny-cyber/BotHFR.git
+cd BotHFR
+bash install.sh
+```
+
+Le dépôt est privé : au `git clone`, GitHub demande ton pseudo, puis un **token** à la place du mot de passe. Pour le créer : GitHub → Settings → Developer settings → Personal access tokens → Fine-grained tokens. Donne-lui accès en **lecture seule** au seul dépôt BotHFR (permission « Contents : Read-only »).
+
+Le script te demande :
+- l'URL de ton webhook Discord
+- tes mots clés, séparés par des virgules
+- les mots à exclure (`vendu` par défaut)
+- s'il doit afficher les annonces qui correspondent en ce moment, et envoyer un message de test sur Discord
+- s'il doit installer le bot comme service (en arrière-plan, relancé s'il plante)
+- si le bot doit se lancer **à chaque démarrage de la machine**
+
+Il crée `config.json` (lisible par toi seul). Si tu lances le script en root, le bot tourne sous un utilisateur `hfrbot` sans droits.
+
+Pour mettre à jour le bot plus tard :
+
+```bash
+cd BotHFR
+git pull https://github.com/p0wny-cyber/BotHFR.git main
+sudo systemctl restart hfr-bot
+```
