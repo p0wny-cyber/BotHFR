@@ -1,0 +1,375 @@
+"""
+Bot HFR -> Discord
+Surveille la section Achats & Ventes de forum.hardware.fr et envoie sur Discord
+les nouvelles annonces dont le titre contient un des mots clés de config.json.
+
+Uniquement la bibliothèque standard de Python (3.9+) : rien à installer.
+
+Utilisation :
+    python hfr_bot.py            -> lance la surveillance en continu
+    python hfr_bot.py --apercu   -> affiche ce qui correspond sur la page actuelle (n'envoie rien)
+    python hfr_bot.py --test     -> envoie un message de test sur Discord
+"""
+
+import html
+import json
+import random
+import re
+import sys
+import time
+import unicodedata
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+DOSSIER = Path(__file__).resolve().parent
+FICHIER_CONFIG = DOSSIER / "config.json"
+FICHIER_ETAT = DOSSIER / "etat.json"
+
+BASE = "https://forum.hardware.fr"
+USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) hfr-alerte-bot/1.0"
+
+# Une ligne de sujet dans la liste HFR
+RE_LIGNE = re.compile(r'<tr class="sujet([^"]*)"[^>]*>(.*?)</tr>', re.S)
+RE_SUJET = re.compile(
+    r'<a href="(/hfr/AchatsVentes/[^"]+)" class="cCatTopic" title="Sujet n\D*(\d+)">(.*?)</a>', re.S
+)
+RE_AUTEUR = re.compile(r'class="sujetCase6[^"]*"[^>]*>(.*?)</td>', re.S)
+RE_SOUS_CAT = re.compile(r"/hfr/AchatsVentes/([^/]+)/")
+
+
+def log(msg):
+    print(f"[{datetime.now():%d/%m %H:%M:%S}] {msg}", flush=True)
+
+
+# ---------------------------------------------------------------- mots clés
+
+def normaliser(texte):
+    """minuscules, sans accents, espaces simples."""
+    texte = unicodedata.normalize("NFKD", texte)
+    texte = "".join(c for c in texte if not unicodedata.combining(c))
+    return re.sub(r"\s+", " ", texte.lower()).strip()
+
+
+def compiler_mot_cle(mot):
+    """
+    Transforme un mot clé en regex :
+      - insensible à la casse et aux accents
+      - mot entier : "4070" ne trouve PAS "4070ti"
+      - "*" = n'importe quelle suite de lettres/chiffres : "4070*" trouve 4070, 4070ti, 4070super
+      - les espaces sont souples : "rtx 4070" trouve "RTX 4070", "RTX4070", "rtx-4070"
+    """
+    morceaux = []
+    for partie in normaliser(mot).split(" "):
+        morceaux.append("[a-z0-9]*".join(re.escape(p) for p in partie.split("*")))
+    corps = r"[\s\-_/.]*".join(morceaux)
+    return re.compile(r"(?<![a-z0-9])" + corps + r"(?![a-z0-9])")
+
+
+def etiquettes(titre):
+    """Le texte des [crochets] du titre (+ le premier mot, pour les titres sans crochets)."""
+    t = normaliser(titre)
+    morceaux = re.findall(r"\[([^\]]*)\]", t)
+    morceaux.append(t.split(" ", 1)[0] if t else "")
+    return " | ".join(morceaux)
+
+
+def trouver_mot_cle(titre, cfg):
+    t = normaliser(titre)
+    if cfg["_types"]:
+        tags = etiquettes(titre)
+        if not any(rx.search(tags) for _, rx in cfg["_types"]):
+            return None
+    for mot, rx in cfg["_exclus"]:
+        if rx.search(t):
+            return None
+    for mot, rx in cfg["_mots"]:
+        if rx.search(t):
+            return mot
+    return None
+
+
+# ---------------------------------------------------------------- HFR
+
+def telecharger(url):
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept-Language": "fr-FR,fr"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return r.read().decode("utf-8", errors="replace")
+
+
+def lire_annonces(url):
+    """Retourne la liste des sujets (hors post-it) de la page."""
+    page = telecharger(url)
+    annonces = []
+    for classes, ligne in RE_LIGNE.findall(page):
+        if "ligne_sticky" in classes:
+            continue
+        m = RE_SUJET.search(ligne)
+        if not m:
+            continue
+        lien, sujet_id, titre = m.groups()
+        auteur = RE_AUTEUR.search(ligne)
+        sc = RE_SOUS_CAT.search(lien)
+        annonces.append({
+            "id": sujet_id,
+            "titre": html.unescape(re.sub(r"<[^>]+>", "", titre)).strip(),
+            "lien": BASE + lien,
+            # HFR glisse des espaces invisibles dans les pseudos
+            "auteur": html.unescape(auteur.group(1)).replace("​", "").strip() if auteur else "?",
+            "categorie": sc.group(1) if sc else "",
+        })
+    return annonces
+
+
+# ---------------------------------------------------------------- Discord
+
+def envoyer_discord(webhook, payload):
+    data = json.dumps(payload).encode("utf-8")
+    for _ in range(5):
+        req = urllib.request.Request(
+            webhook, data=data,
+            headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30):
+                return True
+        except urllib.error.HTTPError as e:
+            if e.code == 429:  # trop de messages d'un coup : Discord dit combien attendre
+                try:
+                    attente = float(json.loads(e.read()).get("retry_after", 2))
+                except Exception:
+                    attente = 2
+                time.sleep(attente + 0.5)
+                continue
+            log(f"Erreur Discord {e.code} : {e.read()[:200]!r}")
+            return False
+        except urllib.error.URLError as e:
+            log(f"Discord injoignable : {e.reason}")
+            time.sleep(5)
+    return False
+
+
+def message_annonce(a, mot, mention):
+    return {
+        "content": mention or None,
+        "embeds": [{
+            "title": a["titre"][:250],
+            "url": a["lien"],
+            "color": 0x2F6FD0,
+            "fields": [
+                {"name": "Mot clé", "value": mot, "inline": True},
+                {"name": "Auteur", "value": a["auteur"] or "?", "inline": True},
+                {"name": "Catégorie", "value": a["categorie"] or "?", "inline": True},
+            ],
+            "footer": {"text": f"HFR Achats & Ventes · sujet n°{a['id']}"},
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }],
+        "allowed_mentions": {"parse": ["everyone", "roles", "users"]},
+    }
+
+
+# ---------------------------------------------------------------- état
+
+def charger_etat():
+    if FICHIER_ETAT.exists():
+        return json.loads(FICHIER_ETAT.read_text(encoding="utf-8"))
+    return {"vus": {}, "id_max": 0}
+
+
+def sauver_etat(etat):
+    # on garde les 5000 derniers sujets vus, ça suffit largement
+    vus = etat["vus"]
+    if len(vus) > 5000:
+        etat["vus"] = dict(sorted(vus.items(), key=lambda kv: kv[1])[-5000:])
+    etat["dernier_tour"] = int(time.time())
+    FICHIER_ETAT.write_text(json.dumps(etat, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def charger_config():
+    if not FICHIER_CONFIG.exists():
+        sys.exit("config.json introuvable à côté du script.\n"
+                 "Copie config.exemple.json en config.json, puis mets-y ton webhook et tes mots clés.")
+    try:
+        cfg = json.loads(FICHIER_CONFIG.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as e:
+        sys.exit(f"Erreur dans config.json, ligne {e.lineno} (ou juste avant) : "
+                 f"il manque sûrement une virgule ou un guillemet.\n"
+                 f"Rappel : chaque mot clé entre guillemets, séparé du suivant par une virgule, "
+                 f"pas de virgule après le dernier.")
+    cfg.setdefault("pages", [BASE + "/hfr/AchatsVentes/liste_sujet-1.htm"])
+    # intervalle aléatoire entre min et max (l'ancien réglage "intervalle_secondes" reste accepté)
+    base = cfg.get("intervalle_secondes", 120)
+    cfg.setdefault("intervalle_min", base)
+    cfg.setdefault("intervalle_max", base)
+    cfg.setdefault("mots_exclus", [])
+    cfg.setdefault("types", [])
+    cfg.setdefault("mention", "")
+    cfg.setdefault("alerter_vieux_sujets_remontes", False)
+    cfg["intervalle_min"] = max(45, int(cfg["intervalle_min"]))  # on reste poli avec HFR
+    cfg["intervalle_max"] = max(cfg["intervalle_min"], int(cfg["intervalle_max"]))
+    cfg["_mots"] = [(m, compiler_mot_cle(m)) for m in cfg.get("mots_cles", []) if m.strip()]
+    cfg["_exclus"] = [(m, compiler_mot_cle(m)) for m in cfg["mots_exclus"] if m.strip()]
+    cfg["_types"] = [(m, compiler_mot_cle(m)) for m in cfg["types"] if m.strip()]
+    if not cfg["_mots"]:
+        sys.exit("Aucun mot clé dans config.json (\"mots_cles\").")
+    return cfg
+
+
+def webhook_ok(cfg):
+    w = cfg.get("webhook_discord", "")
+    return w.startswith("https://discord.com/api/webhooks/") or w.startswith("https://discordapp.com/api/webhooks/")
+
+
+# ---------------------------------------------------------------- démarrage
+
+def duree_lisible(secondes):
+    secondes = int(secondes)
+    j, reste = divmod(secondes, 86400)
+    h, reste = divmod(reste, 3600)
+    m, s = divmod(reste, 60)
+    morceaux = []
+    if j:
+        morceaux.append(f"{j} j")
+    if h:
+        morceaux.append(f"{h} h")
+    if m and not j:
+        morceaux.append(f"{m} min")
+    if not morceaux:
+        morceaux.append(f"{s} s")
+    return " ".join(morceaux)
+
+
+def message_demarrage(cfg, etat):
+    """Au lancement : depuis combien de temps le bot était arrêté (coupure du VPS, plantage...)."""
+    dernier = etat.get("dernier_tour")
+    if dernier is None and FICHIER_ETAT.exists() and etat["vus"]:
+        dernier = FICHIER_ETAT.stat().st_mtime  # anciens etat.json : date du fichier
+    if dernier is None:
+        texte = "🟢 **Bot HFR démarré** (premier lancement)."
+    else:
+        arret = max(0, time.time() - dernier)
+        quand = datetime.fromtimestamp(dernier).strftime("%d/%m/%Y à %H:%M")
+        icone = "🟠" if arret > 15 * 60 else "🟢"
+        texte = (f"{icone} **Bot HFR redémarré** : il était arrêté depuis **{duree_lisible(arret)}** "
+                 f"(dernière vérification le {quand}).")
+        if arret > 15 * 60:
+            texte += "\nLes annonces publiées pendant la coupure et déjà descendues en page 2 n'ont pas pu être vues."
+    log(texte.replace("**", ""))
+    envoyer_discord(cfg["webhook_discord"], {"content": texte})
+
+
+# ---------------------------------------------------------------- boucle
+
+def tirer_attente(cfg):
+    return random.uniform(cfg["intervalle_min"], cfg["intervalle_max"])
+
+
+def attendre(cfg):
+    time.sleep(tirer_attente(cfg))
+
+
+def un_tour(cfg, etat, envoyer=True):
+    """
+    Un sujet est "nouveau" si son numéro n'a jamais été vu.
+    Les numéros HFR augmentent à chaque création de sujet : un sujet dont le numéro est
+    plus petit que le plus grand déjà vu existait avant, c'est un vieux sujet qui
+    remonte parce que quelqu'un y a répondu -> ignoré (sauf si alerter_vieux_sujets_remontes).
+    """
+    stats = {"sujets": 0, "nouveaux": 0, "remontes": 0, "alertes": 0, "erreurs": 0}
+    if "id_max" not in etat:  # anciens etat.json
+        etat["id_max"] = max((int(i) for i in etat["vus"]), default=0)
+    id_max_avant = etat["id_max"]
+    for url in cfg["pages"]:
+        try:
+            annonces = lire_annonces(url)
+        except Exception as e:
+            log(f"Impossible de lire {url} : {e}")
+            stats["erreurs"] += 1
+            continue
+        if not annonces:
+            log(f"Aucun sujet trouvé sur {url} (HFR a changé sa page ?)")
+        stats["sujets"] += len(annonces)
+        for a in annonces:
+            deja_vu = etat["vus"].get(a["id"])
+            etat["vus"][a["id"]] = int(time.time())
+            etat["id_max"] = max(etat["id_max"], int(a["id"]))
+            if deja_vu or not envoyer:
+                continue
+            if int(a["id"]) < id_max_avant and not cfg["alerter_vieux_sujets_remontes"]:
+                stats["remontes"] += 1
+                continue
+            stats["nouveaux"] += 1
+            mot = trouver_mot_cle(a["titre"], cfg)
+            if mot:
+                log(f"   🔔 ALERTE [{mot}] {a['titre']}  ->  {a['lien']}")
+                envoyer_discord(cfg["webhook_discord"], message_annonce(a, mot, cfg["mention"]))
+                stats["alertes"] += 1
+            else:
+                log(f"   · nouveau sujet, pas pour toi : {a['titre']}")
+    return stats
+
+
+def main():
+    # la console Windows n'aime pas les emojis / ═ des titres HFR
+    for flux in (sys.stdout, sys.stderr):
+        try:
+            flux.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+    cfg = charger_config()
+    args = sys.argv[1:]
+
+    if "--apercu" in args:
+        for url in cfg["pages"]:
+            print(f"\n== {url}")
+            for a in lire_annonces(url):
+                mot = trouver_mot_cle(a["titre"], cfg)
+                print(f"  {'>> ' + mot.ljust(14) if mot else ' ' * 17}  {a['titre']}")
+        return
+
+    if not webhook_ok(cfg):
+        sys.exit("Mets l'URL de ton webhook Discord dans config.json (\"webhook_discord\").")
+
+    if "--test" in args:
+        ok = envoyer_discord(cfg["webhook_discord"], {"content": "✅ Bot HFR connecté. Mots clés : "
+                             + ", ".join(m for m, _ in cfg["_mots"])})
+        print("Message envoyé." if ok else "Échec de l'envoi.")
+        return
+
+    etat = charger_etat()
+    message_demarrage(cfg, etat)
+    if not etat["vus"]:
+        # Au tout premier lancement on mémorise ce qui est déjà en ligne sans rien envoyer,
+        # sinon tu recevrais d'un coup toutes les annonces de la page.
+        un_tour(cfg, etat, envoyer=False)
+        sauver_etat(etat)
+        log(f"Premier lancement : {len(etat['vus'])} sujets mémorisés, on surveille les nouveaux.")
+        attendre(cfg)
+
+    log(f"Surveillance de {len(cfg['pages'])} page(s) toutes les {cfg['intervalle_min']} à {cfg['intervalle_max']} s. "
+        f"Mots clés : {', '.join(m for m, _ in cfg['_mots'])}"
+        f" | Types : {', '.join(cfg['types']) or 'tous'}")
+    scan = 0
+    try:
+        while True:
+            scan += 1
+            try:
+                st = un_tour(cfg, etat)
+                sauver_etat(etat)
+                resume = (f"Scan #{scan} : {st['sujets']} sujets lus, {st['nouveaux']} nouveau(x), "
+                          f"{st['alertes']} alerte(s)")
+                if st["remontes"]:
+                    resume += f", {st['remontes']} vieux sujet(s) remonté(s) ignoré(s)"
+                if st["erreurs"]:
+                    resume += f", {st['erreurs']} page(s) illisible(s)"
+            except Exception as e:  # le bot ne doit pas s'arrêter pour une erreur passagère
+                resume = f"Scan #{scan} : erreur ({e})"
+            pause = tirer_attente(cfg)
+            log(f"{resume} - prochain scan dans {pause:.0f} s")
+            time.sleep(pause)
+    except KeyboardInterrupt:
+        log("Arrêt.")
+
+if __name__ == "__main__":
+    main()

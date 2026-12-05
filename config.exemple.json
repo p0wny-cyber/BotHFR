@@ -1,0 +1,26 @@
+{
+  "webhook_discord": "COLLE_ICI_L_URL_DE_TON_WEBHOOK",
+
+  "mots_cles": [
+    "ddr4",
+    "5800x3d",
+    "ddr 4",
+    "ram",
+    "5800 x3d"
+  ],
+
+  "mots_exclus": [
+    "vendu"
+  ],
+
+  "mention": "",
+
+  "alerter_vieux_sujets_remontes": false,
+
+  "intervalle_min": 55,
+  "intervalle_max": 79,
+
+  "pages": [
+    "https://forum.hardware.fr/hfr/AchatsVentes/liste_sujet-1.htm"
+  ]
+}

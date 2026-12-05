@@ -1,0 +1,45 @@
+# Bot HFR → Discord
+
+Ce bot surveille **Achats & Ventes** sur forum.hardware.fr. Il t'envoie sur Discord chaque **nouvelle annonce** dont le titre contient un de tes mots clés.
+
+## 1. Créer le webhook Discord (2 min)
+
+1. Sur ton serveur Discord, ouvre **Paramètres du salon** (roue dentée à côté du salon) → **Intégrations** → **Webhooks** → **Nouveau webhook**.
+2. Donne-lui un nom (par ex. « HFR »), puis clique sur **Copier l'URL du webhook**.
+3. Copie `config.exemple.json` en `config.json`, puis colle cette URL dans `config.json` à la place de `COLLE_ICI_L_URL_DE_TON_WEBHOOK`.
+
+> Cette URL permet à n'importe qui de poster dans ton salon : ne la partage pas. `config.json` est exclu de Git (voir `.gitignore`) pour qu'elle ne parte jamais sur GitHub.
+
+## 2. Régler `config.json`
+
+| Clé | Rôle |
+|---|---|
+| `mots_cles` | Les mots à chercher dans les titres. |
+| `types` | Types d'annonce acceptés, cherchés seulement dans les `[crochets]` du titre : `"VDS"`, `"ACH*"` (ACH et ACHAT), `"ECH"`, `"DON"`… Il suffit d'un seul. Liste vide `[]` = tous les types. Une annonce doit être d'un de ces types **et** contenir un mot clé. |
+| `mots_exclus` | Si le titre contient un de ces mots, on ignore l'annonce (par ex. `"vendu"`, ou `"ach"` pour ne garder que les ventes). |
+| `mention` | Texte ajouté au message, par ex. `"@everyone"` ou `"<@TON_ID_DISCORD>"` pour recevoir une notif sur ton téléphone. Laisse `""` si tu n'en veux pas. |
+| `alerter_vieux_sujets_remontes` | `false` (conseillé) : seuls les sujets **créés** après le lancement du bot déclenchent une alerte. Un vieux sujet qui remonte en page 1 parce que quelqu'un y a répondu est ignoré. `true` : ces sujets remontés déclenchent aussi une alerte (une seule fois chacun). |
+| `intervalle_min` / `intervalle_max` | Temps entre deux vérifications, tiré au hasard entre ces deux valeurs à chaque fois (par ex. 55 et 79 s). Minimum 45 s. Reste raisonnable pour ne pas te faire bloquer par HFR. |
+| `pages` | Les pages surveillées. Par défaut, toute la section A&V. Pour une seule sous-catégorie, mets par exemple `https://forum.hardware.fr/hfr/AchatsVentes/Hardware/liste_sujet-1.htm` (autres choix : `pc-portables`, `Telephonie`, `tablettes`, `Photo-Audio-Video`, `audio-video`, `Softs-livres`, `Divers-4`). |
+
+**Comment s'écrivent les mots clés :**
+- Majuscules et accents ne comptent pas : `ecran` trouve « Écran ».
+- Le mot doit être entier : `4070` ne trouve **pas** « 4070Ti ».
+- `*` remplace n'importe quelle suite de lettres ou de chiffres : `4070*` trouve 4070, 4070Ti et 4070Super.
+- Les espaces sont souples : `rtx 4070` trouve « RTX 4070 », « RTX4070 » et « rtx-4070 ».
+
+## 3. Lancer
+
+Il faut Python 3.9 ou plus récent (https://www.python.org), sans rien d'autre à installer.
+
+```
+python hfr_bot.py --apercu   # montre ce qui correspond sur la page actuelle, n'envoie rien
+python hfr_bot.py --test     # envoie un message de test sur Discord
+python hfr_bot.py            # lance la surveillance (ou double-clic sur lancer.bat)
+```
+
+- Au **premier lancement**, le bot mémorise les annonces déjà en ligne sans rien envoyer. Il ne te prévient ensuite que pour les nouvelles.
+- Il ne prévient qu'**une seule fois** par sujet, et seulement pour les sujets **nouvellement créés**. Chaque sujet HFR a un numéro qui augmente à chaque création : un sujet dont le numéro est plus petit que le plus récent déjà vu est un vieux sujet remonté, et il est ignoré.
+- Ce qu'il a déjà vu est enregistré dans `etat.json`. Supprime ce fichier pour repartir de zéro.
+- Le bot tourne **tant que la fenêtre reste ouverte** et que le PC est allumé. Pour qu'il tourne en permanence, mets-le sur une machine toujours allumée (Raspberry Pi, petit serveur ou VPS).
+- Il lit seulement les **titres** des annonces, pas leur contenu.

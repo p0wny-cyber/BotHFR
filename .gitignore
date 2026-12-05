@@ -1,0 +1,8 @@
+# contient l'URL secrète du webhook Discord : ne jamais l'envoyer sur GitHub
+config.json
+
+# mémoire du bot, propre à chaque machine
+etat.json
+
+__pycache__/
+*.pyc
