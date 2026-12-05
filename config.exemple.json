@@ -17,6 +17,7 @@
 
   "alerter_vieux_sujets_remontes": false,
   "alerter_titres_modifies": true,
+  "lire_premier_message": true,
 
   "intervalle_min": 55,
   "intervalle_max": 79,
