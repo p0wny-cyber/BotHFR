@@ -23,5 +23,8 @@
 
   "pages": [
     "https://forum.hardware.fr/hfr/AchatsVentes/liste_sujet-1.htm"
-  ]
+  ],
+
+  "boutiques": [],
+  "intervalle_boutiques_minutes": 10
 }

@@ -11,9 +11,11 @@ Utilisation :
     python hfr_bot.py --test     -> envoie un message de test sur Discord
     python hfr_bot.py --simuler ["titre"]  -> simule l'arrivée d'une nouvelle annonce (vraie alerte Discord)
     python hfr_bot.py --simuler-modif ["titre"]  -> simule un vieux sujet réédité avec ce titre
+    python hfr_bot.py --simuler-boutique ["ligne"]  -> simule un article ajouté dans un topic boutique
 """
 
 import copy
+import hashlib
 import html
 import json
 import random
@@ -128,6 +130,38 @@ def lire_annonces(url):
     return annonces
 
 
+RE_PREMIER_MSG = re.compile(r'<div id="para\d+">(.*?)<div style="clear: both;">', re.S)
+RE_BARRE = re.compile(r"<(strike|s|del)\b[^>]*>.*?</\1>", re.S | re.I)
+RE_ID_LIEN = re.compile(r"sujet_(\d+)_")
+
+
+def lire_boutique(url):
+    """
+    Topic "boutique" (titre fixe, articles listés dans le 1er message) :
+    retourne {id, titre, lien, lignes} avec les lignes du 1er message.
+    Le texte barré (articles vendus) est retiré.
+    """
+    url = re.sub(r"_\d+\.htm", "_1.htm", url.split("#")[0])  # toujours la page 1 du topic
+    page = telecharger(url)
+    m = RE_PREMIER_MSG.search(page)
+    if not m:
+        raise ValueError("premier message introuvable")
+    texte = RE_BARRE.sub(" ", m.group(1))
+    texte = re.sub(r"<br\s*/?>|</p>|</div>|</tr>|</li>", "\n", texte, flags=re.I)
+    texte = html.unescape(re.sub(r"<[^>]+>", " ", texte))
+    lignes = [re.sub(r"\s+", " ", l).strip() for l in texte.split("\n")]
+    t = re.search(r"<title>(.*?)</title>", page, re.S)
+    titre = html.unescape(t.group(1)).strip() if t else url
+    titre = re.sub(r" - [^-]+ - Achats & Ventes - FORUM HardWare\.fr$", "", titre)
+    sid = RE_ID_LIEN.search(url)
+    return {"id": sid.group(1) if sid else url, "titre": titre, "lien": url,
+            "lignes": [l for l in lignes if re.search(r"\w", l)]}
+
+
+def empreinte(ligne):
+    return hashlib.md5(normaliser(ligne).encode("utf-8")).hexdigest()[:12]
+
+
 # ---------------------------------------------------------------- Discord
 
 def envoyer_discord(webhook, payload):
@@ -180,6 +214,27 @@ def message_annonce(a, mot, mention, ancien_titre=None):
     }
 
 
+def message_boutique(b, nouvelles, mention):
+    texte = "\n".join(f"• {l[:300]}" for l, _ in nouvelles)
+    if len(texte) > 3900:
+        texte = texte[:3900] + "\n…"
+    mots = sorted({m for _, ms in nouvelles for m in ms})
+    return {
+        "content": mention or None,
+        "embeds": [{
+            "author": {"name": "🏪 Nouveauté dans un topic boutique"},
+            "title": b["titre"][:250],
+            "url": b["lien"],
+            "description": texte,
+            "color": 0x2ECC71,
+            "fields": [{"name": "Mot clé", "value": ", ".join(mots)[:1000], "inline": True}],
+            "footer": {"text": f"HFR Achats & Ventes · sujet n°{b['id']} · 1er message modifié"},
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }],
+        "allowed_mentions": {"parse": ["everyone", "roles", "users"]},
+    }
+
+
 # ---------------------------------------------------------------- état
 
 def charger_etat():
@@ -219,6 +274,12 @@ def charger_config():
     cfg.setdefault("mention", "")
     cfg.setdefault("alerter_vieux_sujets_remontes", False)
     cfg.setdefault("alerter_titres_modifies", True)
+    cfg["boutiques"] = [u.strip() for u in cfg.get("boutiques", []) if u.strip()]
+    cfg["intervalle_boutiques_minutes"] = max(5, float(cfg.get("intervalle_boutiques_minutes", 10)))
+    for u in cfg["boutiques"]:
+        if not RE_ID_LIEN.search(u):
+            sys.exit(f"Dans \"boutiques\" de config.json, ce n'est pas un lien de topic HFR : {u}\n"
+                     f"Copie le lien du topic depuis ton navigateur (il contient « sujet_123456_1.htm »).")
     cfg["intervalle_min"] = max(45, int(cfg["intervalle_min"]))  # on reste poli avec HFR
     cfg["intervalle_max"] = max(cfg["intervalle_min"], int(cfg["intervalle_max"]))
     cfg["_mots"] = [(m, compiler_mot_cle(m)) for m in cfg.get("mots_cles", []) if m.strip()]
@@ -344,6 +405,84 @@ def un_tour(cfg, etat, envoyer=True, lecteur=None):
     return stats
 
 
+def tour_boutiques(cfg, etat, envoyer=True, lecteur=None, forcer=False):
+    """
+    Topics "boutique" : le titre ne change jamais, le vendeur modifie son 1er message.
+    Chaque topic est relu toutes les ~intervalle_boutiques_minutes (pas à chaque scan,
+    pour limiter le trafic). On retient une empreinte de chaque ligne du 1er message ;
+    une ligne jamais vue qui contient un mot clé (et pas de mot exclu, et pas barrée)
+    déclenche une alerte. La première lecture d'un topic mémorise sans alerter.
+    """
+    stats = {"verifiees": 0, "alertes": 0, "erreurs": 0}
+    bq = etat.setdefault("boutiques", {})
+    ids = {RE_ID_LIEN.search(u).group(1): u for u in cfg["boutiques"]}
+    for sid in list(bq):
+        if sid not in ids:  # retiré de config.json
+            del bq[sid]
+    maintenant = time.time()
+    for sid, url in ids.items():
+        e = bq.get(sid)
+        if e and not forcer and maintenant < e.get("prochain", 0):
+            continue
+        try:
+            b = (lecteur or lire_boutique)(url)
+        except Exception as ex:
+            log(f"   Boutique illisible {url} : {ex}")
+            stats["erreurs"] += 1
+            if e:
+                e["prochain"] = maintenant + 60 * cfg["intervalle_boutiques_minutes"]
+            continue
+        stats["verifiees"] += 1
+        empreintes = [empreinte(l) for l in b["lignes"]]
+        prochain = maintenant + 60 * cfg["intervalle_boutiques_minutes"] * random.uniform(0.8, 1.2)
+        if e is None:
+            bq[sid] = {"titre": b["titre"], "lignes": sorted(set(empreintes)), "prochain": prochain}
+            log(f"   🏪 Boutique « {b['titre']} » mémorisée ({len(b['lignes'])} lignes), "
+                f"on surveille les nouveautés.")
+            continue
+        anciennes = set(e["lignes"])
+        nouvelles, deja = [], set()
+        for l, emp in zip(b["lignes"], empreintes):
+            if emp in anciennes or emp in deja:
+                continue
+            deja.add(emp)
+            mots = mots_trouves(l, cfg)
+            if mots:
+                nouvelles.append((l, mots))
+        e.update(titre=b["titre"], lignes=sorted(set(empreintes)), prochain=prochain)
+        if nouvelles and envoyer:
+            for l, mots in nouvelles:
+                log(f"   🏪🔔 ALERTE boutique [{mots[0]}] « {b['titre']} » : {l}")
+            envoyer_discord(cfg["webhook_discord"], message_boutique(b, nouvelles, cfg["mention"]))
+            stats["alertes"] += 1
+    return stats
+
+
+def simuler_boutique(cfg, args):
+    """
+    python3 hfr_bot.py --simuler-boutique ["ligne ajoutée"]
+    Relit le 1er topic de "boutiques" et fait comme si le vendeur venait d'y ajouter
+    cette ligne. Vraie alerte Discord. etat.json n'est pas modifié.
+    """
+    if not cfg["boutiques"]:
+        sys.exit("Aucun topic dans \"boutiques\" de config.json : ajoute d'abord le lien d'un topic boutique.")
+    i = args.index("--simuler-boutique")
+    ligne = args[i + 1] if i + 1 < len(args) and not args[i + 1].startswith("--") \
+        else "AMD Ryzen 7 5800X3D en boîte - 180€ (SIMULATION)"
+    url = cfg["boutiques"][0]
+    vraie = lire_boutique(url)
+    log(f"SIMULATION : ajout de la ligne « {ligne} » dans la boutique « {vraie['titre']} »")
+    if not mots_trouves(ligne, cfg):
+        log("Cette ligne ne contient aucun de tes mots clés (ou contient un mot exclu) : il n'y aura pas d'alerte.")
+    etat = copy.deepcopy(charger_etat())
+    cfg = dict(cfg, boutiques=[url])
+    etat.setdefault("boutiques", {}).pop(vraie["id"], None)
+    tour_boutiques(cfg, etat, envoyer=False, lecteur=lambda u: vraie)  # état actuel du topic
+    modifiee = dict(vraie, lignes=vraie["lignes"] + [ligne])
+    st = tour_boutiques(cfg, etat, lecteur=lambda u: modifiee, forcer=True)
+    log(f"Résultat : {st['alertes']} alerte(s) envoyée(s) sur Discord. etat.json n'a pas été modifié.")
+
+
 def simuler(cfg, args):
     """
     python3 hfr_bot.py --simuler ["titre de l'annonce"]
@@ -411,10 +550,21 @@ def main():
             for a in lire_annonces(url):
                 mot = trouver_mot_cle(a["titre"], cfg)
                 print(f"  {'>> ' + mot.ljust(14) if mot else ' ' * 17}  {a['titre']}")
+        for url in cfg["boutiques"]:
+            b = lire_boutique(url)
+            print(f"\n== Boutique « {b['titre']} » ({len(b['lignes'])} lignes, texte barré ignoré)")
+            for l in b["lignes"]:
+                mots = mots_trouves(l, cfg)
+                if mots:
+                    print(f"  >> {mots[0].ljust(14)}  {l[:150]}")
         return
 
     if not webhook_ok(cfg):
         sys.exit("Mets l'URL de ton webhook Discord dans config.json (\"webhook_discord\").")
+
+    if "--simuler-boutique" in args:
+        simuler_boutique(cfg, args)
+        return
 
     if "--simuler-modif" in args:
         simuler_modif(cfg, args)
@@ -442,16 +592,22 @@ def main():
 
     log(f"Surveillance de {len(cfg['pages'])} page(s) toutes les {cfg['intervalle_min']} à {cfg['intervalle_max']} s. "
         f"Mots clés : {', '.join(m for m, _ in cfg['_mots'])}"
-        f" | Types : {', '.join(cfg['types']) or 'tous'}")
+        f" | Types : {', '.join(cfg['types']) or 'tous'}"
+        f" | Boutiques : {len(cfg['boutiques'])} (relues toutes les ~{cfg['intervalle_boutiques_minutes']:g} min)")
     scan = 0
     try:
         while True:
             scan += 1
             try:
                 st = un_tour(cfg, etat)
+                sb = tour_boutiques(cfg, etat)
                 sauver_etat(etat)
                 resume = (f"Scan #{scan} : {st['sujets']} sujets lus, {st['nouveaux']} nouveau(x), "
-                          f"{st['alertes']} alerte(s)")
+                          f"{st['alertes'] + sb['alertes']} alerte(s)")
+                if sb["verifiees"]:
+                    resume += f", {sb['verifiees']} boutique(s) relue(s)"
+                if sb["erreurs"]:
+                    resume += f", {sb['erreurs']} boutique(s) illisible(s)"
                 if st["modifies"]:
                     resume += f", {st['modifies']} titre(s) modifié(s)"
                 if st["remontes"]:
