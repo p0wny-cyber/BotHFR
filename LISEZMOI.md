@@ -35,6 +35,7 @@ Il faut Python 3.9 ou plus récent (https://www.python.org), sans rien d'autre �
 ```
 python hfr_bot.py --apercu   # montre ce qui correspond sur la page actuelle, n'envoie rien
 python hfr_bot.py --test     # envoie un message de test sur Discord
+python hfr_bot.py --simuler "[VDS] Kit DDR4 2x16Go"   # simule une nouvelle annonce : vraie alerte Discord, etat.json non modifié
 python hfr_bot.py            # lance la surveillance (ou double-clic sur lancer.bat)
 ```
 

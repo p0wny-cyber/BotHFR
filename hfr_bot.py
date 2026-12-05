@@ -9,8 +9,10 @@ Utilisation :
     python hfr_bot.py            -> lance la surveillance en continu
     python hfr_bot.py --apercu   -> affiche ce qui correspond sur la page actuelle (n'envoie rien)
     python hfr_bot.py --test     -> envoie un message de test sur Discord
+    python hfr_bot.py --simuler ["titre"]  -> simule l'arrivée d'une nouvelle annonce (vraie alerte Discord)
 """
 
+import copy
 import html
 import json
 import random
@@ -269,7 +271,7 @@ def attendre(cfg):
     time.sleep(tirer_attente(cfg))
 
 
-def un_tour(cfg, etat, envoyer=True):
+def un_tour(cfg, etat, envoyer=True, lecteur=None):
     """
     Un sujet est "nouveau" si son numéro n'a jamais été vu.
     Les numéros HFR augmentent à chaque création de sujet : un sujet dont le numéro est
@@ -282,7 +284,7 @@ def un_tour(cfg, etat, envoyer=True):
     id_max_avant = etat["id_max"]
     for url in cfg["pages"]:
         try:
-            annonces = lire_annonces(url)
+            annonces = (lecteur or lire_annonces)(url)
         except Exception as e:
             log(f"Impossible de lire {url} : {e}")
             stats["erreurs"] += 1
@@ -310,6 +312,34 @@ def un_tour(cfg, etat, envoyer=True):
     return stats
 
 
+def simuler(cfg, args):
+    """
+    python3 hfr_bot.py --simuler ["titre de l'annonce"]
+    Lit la vraie page HFR, y ajoute en haut un faux sujet tout neuf, et fait passer le tout
+    par le même code que la surveillance (filtres, mots clés, envoi Discord).
+    Travaille sur une copie de la mémoire : etat.json n'est pas modifié.
+    """
+    i = args.index("--simuler")
+    titre = args[i + 1] if i + 1 < len(args) and not args[i + 1].startswith("--")         else "[VDS] AMD Ryzen 7 5800X3D + ventirad - 180€ fdpin (SIMULATION)"
+    url = cfg["pages"][0]
+    vraie_page = lire_annonces(url)
+    faux = {
+        "id": str(max((int(a["id"]) for a in vraie_page), default=0) + 1),
+        "titre": titre,
+        "lien": url,  # le faux sujet n'existe pas : le lien ouvre la liste A&V
+        "auteur": "simulation",
+        "categorie": "Hardware",
+    }
+    log(f"SIMULATION : faux nouveau sujet n°{faux['id']} « {titre} »")
+    if not trouver_mot_cle(titre, cfg):
+        log("Ce titre ne contient aucun de tes mots clés (ou contient un mot exclu) : il n'y aura pas d'alerte.")
+    etat = copy.deepcopy(charger_etat())
+    if not etat["vus"]:
+        un_tour(cfg, etat, envoyer=False, lecteur=lambda u: vraie_page)
+    st = un_tour(cfg, etat, lecteur=lambda u: [faux] + vraie_page if u == url else [])
+    log(f"Résultat : {st['alertes']} alerte(s) envoyée(s) sur Discord. etat.json n'a pas été modifié.")
+
+
 def main():
     # la console Windows n'aime pas les emojis / ═ des titres HFR
     for flux in (sys.stdout, sys.stderr):
@@ -330,6 +360,10 @@ def main():
 
     if not webhook_ok(cfg):
         sys.exit("Mets l'URL de ton webhook Discord dans config.json (\"webhook_discord\").")
+
+    if "--simuler" in args:
+        simuler(cfg, args)
+        return
 
     if "--test" in args:
         ok = envoyer_discord(cfg["webhook_discord"], {"content": "✅ Bot HFR connecté. Mots clés : "
