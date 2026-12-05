@@ -10,6 +10,7 @@ Utilisation :
     python hfr_bot.py --apercu   -> affiche ce qui correspond sur la page actuelle (n'envoie rien)
     python hfr_bot.py --test     -> envoie un message de test sur Discord
     python hfr_bot.py --simuler ["titre"]  -> simule l'arrivée d'une nouvelle annonce (vraie alerte Discord)
+    python hfr_bot.py --simuler-modif ["titre"]  -> simule un vieux sujet réédité avec ce titre
 """
 
 import copy
@@ -77,19 +78,22 @@ def etiquettes(titre):
     return " | ".join(morceaux)
 
 
-def trouver_mot_cle(titre, cfg):
+def mots_trouves(titre, cfg):
+    """Tous les mots clés présents dans le titre ([] si un mot exclu y est)."""
     t = normaliser(titre)
     if cfg["_types"]:
         tags = etiquettes(titre)
         if not any(rx.search(tags) for _, rx in cfg["_types"]):
-            return None
+            return []
     for mot, rx in cfg["_exclus"]:
         if rx.search(t):
-            return None
-    for mot, rx in cfg["_mots"]:
-        if rx.search(t):
-            return mot
-    return None
+            return []
+    return [mot for mot, rx in cfg["_mots"] if rx.search(t)]
+
+
+def trouver_mot_cle(titre, cfg):
+    mots = mots_trouves(titre, cfg)
+    return mots[0] if mots else None
 
 
 # ---------------------------------------------------------------- HFR
@@ -152,21 +156,26 @@ def envoyer_discord(webhook, payload):
     return False
 
 
-def message_annonce(a, mot, mention):
+def message_annonce(a, mot, mention, ancien_titre=None):
+    embed = {
+        "title": a["titre"][:250],
+        "url": a["lien"],
+        "color": 0x2F6FD0,
+        "fields": [
+            {"name": "Mot clé", "value": mot, "inline": True},
+            {"name": "Auteur", "value": a["auteur"] or "?", "inline": True},
+            {"name": "Catégorie", "value": a["categorie"] or "?", "inline": True},
+        ],
+        "footer": {"text": f"HFR Achats & Ventes · sujet n°{a['id']}"},
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+    if ancien_titre is not None:  # vieux sujet réédité pour vendre autre chose
+        embed["color"] = 0xE67E22
+        embed["author"] = {"name": "✏️ Annonce modifiée"}
+        embed["fields"].append({"name": "Ancien titre", "value": ancien_titre[:1000] or "?", "inline": False})
     return {
         "content": mention or None,
-        "embeds": [{
-            "title": a["titre"][:250],
-            "url": a["lien"],
-            "color": 0x2F6FD0,
-            "fields": [
-                {"name": "Mot clé", "value": mot, "inline": True},
-                {"name": "Auteur", "value": a["auteur"] or "?", "inline": True},
-                {"name": "Catégorie", "value": a["categorie"] or "?", "inline": True},
-            ],
-            "footer": {"text": f"HFR Achats & Ventes · sujet n°{a['id']}"},
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-        }],
+        "embeds": [embed],
         "allowed_mentions": {"parse": ["everyone", "roles", "users"]},
     }
 
@@ -176,7 +185,7 @@ def message_annonce(a, mot, mention):
 def charger_etat():
     if FICHIER_ETAT.exists():
         return json.loads(FICHIER_ETAT.read_text(encoding="utf-8"))
-    return {"vus": {}, "id_max": 0}
+    return {"vus": {}, "id_max": 0, "titres": {}}
 
 
 def sauver_etat(etat):
@@ -184,6 +193,7 @@ def sauver_etat(etat):
     vus = etat["vus"]
     if len(vus) > 5000:
         etat["vus"] = dict(sorted(vus.items(), key=lambda kv: kv[1])[-5000:])
+        etat["titres"] = {i: t for i, t in etat.get("titres", {}).items() if i in etat["vus"]}
     etat["dernier_tour"] = int(time.time())
     FICHIER_ETAT.write_text(json.dumps(etat, ensure_ascii=False, indent=1), encoding="utf-8")
 
@@ -208,6 +218,7 @@ def charger_config():
     cfg.setdefault("types", [])
     cfg.setdefault("mention", "")
     cfg.setdefault("alerter_vieux_sujets_remontes", False)
+    cfg.setdefault("alerter_titres_modifies", True)
     cfg["intervalle_min"] = max(45, int(cfg["intervalle_min"]))  # on reste poli avec HFR
     cfg["intervalle_max"] = max(cfg["intervalle_min"], int(cfg["intervalle_max"]))
     cfg["_mots"] = [(m, compiler_mot_cle(m)) for m in cfg.get("mots_cles", []) if m.strip()]
@@ -277,10 +288,15 @@ def un_tour(cfg, etat, envoyer=True, lecteur=None):
     Les numéros HFR augmentent à chaque création de sujet : un sujet dont le numéro est
     plus petit que le plus grand déjà vu existait avant, c'est un vieux sujet qui
     remonte parce que quelqu'un y a répondu -> ignoré (sauf si alerter_vieux_sujets_remontes).
+
+    Le titre de chaque sujet est mémorisé. Si le vendeur réédite son sujet pour vendre
+    autre chose et que le nouveau titre contient un mot clé que l'ancien n'avait pas,
+    on alerte (alerter_titres_modifies).
     """
-    stats = {"sujets": 0, "nouveaux": 0, "remontes": 0, "alertes": 0, "erreurs": 0}
+    stats = {"sujets": 0, "nouveaux": 0, "remontes": 0, "modifies": 0, "alertes": 0, "erreurs": 0}
     if "id_max" not in etat:  # anciens etat.json
         etat["id_max"] = max((int(i) for i in etat["vus"]), default=0)
+    titres = etat.setdefault("titres", {})  # anciens etat.json : pas de titres
     id_max_avant = etat["id_max"]
     for url in cfg["pages"]:
         try:
@@ -294,9 +310,25 @@ def un_tour(cfg, etat, envoyer=True, lecteur=None):
         stats["sujets"] += len(annonces)
         for a in annonces:
             deja_vu = etat["vus"].get(a["id"])
+            ancien_titre = titres.get(a["id"])
             etat["vus"][a["id"]] = int(time.time())
             etat["id_max"] = max(etat["id_max"], int(a["id"]))
-            if deja_vu or not envoyer:
+            titres[a["id"]] = a["titre"]
+            if not envoyer:
+                continue
+            if deja_vu:
+                if ancien_titre is None or normaliser(ancien_titre) == normaliser(a["titre"]):
+                    continue
+                stats["modifies"] += 1
+                gagnes = [m for m in mots_trouves(a["titre"], cfg) if m not in mots_trouves(ancien_titre, cfg)]
+                if gagnes and cfg["alerter_titres_modifies"]:
+                    log(f"   ✏️🔔 ALERTE annonce modifiée [{gagnes[0]}] « {ancien_titre} »  ->  "
+                        f"« {a['titre']} »  ->  {a['lien']}")
+                    envoyer_discord(cfg["webhook_discord"],
+                                    message_annonce(a, gagnes[0], cfg["mention"], ancien_titre))
+                    stats["alertes"] += 1
+                else:
+                    log(f"   · titre modifié, pas pour toi : « {ancien_titre} »  ->  « {a['titre']} »")
                 continue
             if int(a["id"]) < id_max_avant and not cfg["alerter_vieux_sujets_remontes"]:
                 stats["remontes"] += 1
@@ -340,6 +372,29 @@ def simuler(cfg, args):
     log(f"Résultat : {st['alertes']} alerte(s) envoyée(s) sur Discord. etat.json n'a pas été modifié.")
 
 
+def simuler_modif(cfg, args):
+    """
+    python3 hfr_bot.py --simuler-modif ["nouveau titre"]
+    Prend un vrai sujet de la page HFR et fait comme si son vendeur venait de le rééditer
+    avec ce nouveau titre. Vraie alerte Discord si le nouveau titre a un mot clé que
+    l'ancien n'avait pas. etat.json n'est pas modifié.
+    """
+    i = args.index("--simuler-modif")
+    titre = args[i + 1] if i + 1 < len(args) and not args[i + 1].startswith("--") \
+        else "[VDS] AMD Ryzen 7 5800X3D + ventirad - 180€ fdpin (SIMULATION titre modifié)"
+    url = cfg["pages"][0]
+    vraie_page = lire_annonces(url)
+    if not vraie_page:
+        sys.exit("Impossible de lire la page HFR.")
+    cible = vraie_page[-1]
+    log(f"SIMULATION : le sujet n°{cible['id']} « {cible['titre']} » est réédité en « {titre} »")
+    etat = copy.deepcopy(charger_etat())
+    un_tour(cfg, etat, envoyer=False, lecteur=lambda u: vraie_page if u == url else [])  # ancien titre mémorisé
+    page_modifiee = [dict(cible, titre=titre)] + vraie_page[:-1]  # le sujet remonte en haut avec son nouveau titre
+    st = un_tour(cfg, etat, lecteur=lambda u: page_modifiee if u == url else [])
+    log(f"Résultat : {st['alertes']} alerte(s) envoyée(s) sur Discord. etat.json n'a pas été modifié.")
+
+
 def main():
     # la console Windows n'aime pas les emojis / ═ des titres HFR
     for flux in (sys.stdout, sys.stderr):
@@ -360,6 +415,10 @@ def main():
 
     if not webhook_ok(cfg):
         sys.exit("Mets l'URL de ton webhook Discord dans config.json (\"webhook_discord\").")
+
+    if "--simuler-modif" in args:
+        simuler_modif(cfg, args)
+        return
 
     if "--simuler" in args:
         simuler(cfg, args)
@@ -393,6 +452,8 @@ def main():
                 sauver_etat(etat)
                 resume = (f"Scan #{scan} : {st['sujets']} sujets lus, {st['nouveaux']} nouveau(x), "
                           f"{st['alertes']} alerte(s)")
+                if st["modifies"]:
+                    resume += f", {st['modifies']} titre(s) modifié(s)"
                 if st["remontes"]:
                     resume += f", {st['remontes']} vieux sujet(s) remonté(s) ignoré(s)"
                 if st["erreurs"]:

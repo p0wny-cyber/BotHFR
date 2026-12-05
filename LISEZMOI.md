@@ -19,6 +19,7 @@ Ce bot surveille **Achats & Ventes** sur forum.hardware.fr. Il t'envoie sur Disc
 | `mots_exclus` | Si le titre contient un de ces mots, on ignore l'annonce (par ex. `"vendu"`, ou `"ach"` pour ne garder que les ventes). |
 | `mention` | Texte ajouté au message, par ex. `"@everyone"` ou `"<@TON_ID_DISCORD>"` pour recevoir une notif sur ton téléphone. Laisse `""` si tu n'en veux pas. |
 | `alerter_vieux_sujets_remontes` | `false` (conseillé) : seuls les sujets **créés** après le lancement du bot déclenchent une alerte. Un vieux sujet qui remonte en page 1 parce que quelqu'un y a répondu est ignoré. `true` : ces sujets remontés déclenchent aussi une alerte (une seule fois chacun). |
+| `alerter_titres_modifies` | `true` (par défaut) : le bot retient le titre de chaque sujet. Si un vendeur réédite son vieux sujet pour vendre autre chose et que le **nouveau titre contient un mot clé que l'ancien n'avait pas**, tu reçois une alerte orange « ✏️ Annonce modifiée » avec l'ancien titre. Un simple changement de prix sur une annonce qui t'intéressait déjà n'envoie rien. `false` pour désactiver. |
 | `intervalle_min` / `intervalle_max` | Temps entre deux vérifications, tiré au hasard entre ces deux valeurs à chaque fois (par ex. 55 et 79 s). Minimum 45 s. Reste raisonnable pour ne pas te faire bloquer par HFR. |
 | `pages` | Les pages surveillées. Par défaut, toute la section A&V. Pour une seule sous-catégorie, mets par exemple `https://forum.hardware.fr/hfr/AchatsVentes/Hardware/liste_sujet-1.htm` (autres choix : `pc-portables`, `Telephonie`, `tablettes`, `Photo-Audio-Video`, `audio-video`, `Softs-livres`, `Divers-4`). |
 
@@ -36,6 +37,7 @@ Il faut Python 3.9 ou plus récent (https://www.python.org), sans rien d'autre �
 python hfr_bot.py --apercu   # montre ce qui correspond sur la page actuelle, n'envoie rien
 python hfr_bot.py --test     # envoie un message de test sur Discord
 python hfr_bot.py --simuler "[VDS] Kit DDR4 2x16Go"   # simule une nouvelle annonce : vraie alerte Discord, etat.json non modifié
+python hfr_bot.py --simuler-modif "[VDS] RTX 4070"    # simule un vieux sujet réédité avec ce titre
 python hfr_bot.py            # lance la surveillance (ou double-clic sur lancer.bat)
 ```
 
@@ -44,6 +46,7 @@ python hfr_bot.py            # lance la surveillance (ou double-clic sur lancer.
 - Ce qu'il a déjà vu est enregistré dans `etat.json`. Supprime ce fichier pour repartir de zéro.
 - Le bot tourne **tant que la fenêtre reste ouverte** et que le PC est allumé. Pour qu'il tourne en permanence, mets-le sur une machine toujours allumée (Raspberry Pi, petit serveur ou VPS).
 - Il lit seulement les **titres** des annonces, pas leur contenu.
+- Un sujet réédité n'est repéré que quand il passe sur la page surveillée (page 1), en général quand le vendeur le fait remonter (« up ») ou que quelqu'un y répond. Pour un sujet que le bot n'a jamais vu, il retient le titre la première fois, sans alerte, et alerte seulement si ce titre change ensuite.
 
 ## 4. Installer sur un serveur Linux (VPS)
 
